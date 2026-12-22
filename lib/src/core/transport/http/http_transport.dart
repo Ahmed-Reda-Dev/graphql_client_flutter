@@ -351,11 +351,13 @@ final class HttpTransport implements GraphQLTransport {
           e.message == 'PersistedQueryNotFound' ||
           e.code == 'PERSISTED_QUERY_NOT_FOUND');
 
-  /// `SocketException` lives in `dart:io`, which is unavailable on the web.
+  /// These live in `dart:io`, which is unavailable on the web. An
+  /// `HttpException` means the connection was cut during the answer.
   static bool _looksLikeNetworkError(Object? error) {
     final text = error?.toString() ?? '';
     return text.contains('SocketException') ||
         text.contains('HandshakeException') ||
+        text.contains('HttpException') ||
         text.contains('XMLHttpRequest');
   }
 }

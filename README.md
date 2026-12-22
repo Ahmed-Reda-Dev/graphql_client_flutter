@@ -262,7 +262,7 @@ final result = await client.mutate(
 
 - Waiting mutations are sent one at a time, in the order they were made.
 - They are saved with the cache, so they survive restarts. With a `PersistentStore` codec, they are encrypted too.
-- A mutation stays queued while a later try may succeed: the server is unreachable, times out, fails (5xx) or asks for credentials (401, for example before the token is restored at startup). It leaves the queue once the server accepts or rejects it.
+- A mutation stays queued while a later try may succeed: the server is unreachable (also behind the login page of a public network), times out, fails (5xx), is too busy (429) or asks for credentials (401 or `UNAUTHENTICATED`, for example before the token is restored at startup). It leaves the queue once the server accepts or rejects it.
 - Every attempt is reported to your `GraphQLObserver`s, including attempts for mutations restored after a restart, which no caller is waiting for.
 - `resetStore()` discards the queue, so one user's changes are never sent as another user's.
 - Opt in only for mutations that are safe to send later. Payments, for example, are not.
@@ -277,13 +277,62 @@ StreamBuilder<int>(
 );
 ```
 
-The queue retries after any successful request, on a backoff timer, and when the app returns to the foreground. To also retry the moment the network comes back, report connectivity to the client, for example with [`connectivity_plus`](https://pub.dev/packages/connectivity_plus):
+The queue retries after any answer from the server, on a backoff timer, and when the app returns to the foreground. After a failure of the server itself (5xx or 429), or when a try started by an answer fails too, it waits for the timer. To also retry the moment the network comes back, report connectivity to the client, for example with [`connectivity_plus`](https://pub.dev/packages/connectivity_plus):
 
 ```dart
 Connectivity().onConnectivityChanged.listen((results) {
   client.setOnline(!results.contains(ConnectivityResult.none));
 });
 ```
+
+**Never make the user wait.** `queueMutation` completes as soon as the mutation is saved on the device, and throws if it can't be saved. Keep your own data with it in `extra`:
+
+```dart
+await client.queueMutation(
+  addTodo,
+  variables: {'title': title},
+  extra: {'listId': listId},
+);
+
+final queue = client.offlineQueue;
+for (final mutation in queue.mutations) { ... } // variables, extra, status, wasSent
+queue.update(id, variables: {'title': newTitle}); // false once it was sent
+queue.remove([id]);
+```
+
+**Decide how each mutation is treated.** Delivery is at least once: when an answer is lost, the mutation is sent again. If a resend would do harm and the server can't detect it, look first. Rules are registered on the client by operation name, so they also apply after a restart:
+
+```dart
+final client = GraphQLClient(
+  endpoint,
+  offlineMutations: {
+    'AddTodo': OfflineMutation(
+      line: 'todos',        // lines are sent independently of each other
+      keepWhenDone: true,   // stays in queue.mutations until you remove it
+      beforeSend: (mutation) async {
+        if (!mutation.wasSent) return const SendDecision.send();
+        return switch (await findOnServer(mutation)) {
+          Found.yes => const SendDecision.done(),
+          Found.no => const SendDecision.send(),
+          Found.unknown => const SendDecision.later(),
+        };
+      },
+      onFailure: (mutation, error) => switch (error.kind) {
+        // The server refused it: a retry would only hold up the next ones.
+        GraphQLErrorKind.graphql ||
+        GraphQLErrorKind.invalidRequest ||
+        GraphQLErrorKind.forbidden =>
+          FailureDecision.reject, // or .skip, to keep it and go on
+        _ => FailureDecision.retry,
+      },
+    ),
+  },
+);
+```
+
+- **`keepWhenDone`:** without it, a mutation that is rejected after a restart just disappears. With it, `status`, `data` and `error` stay available, also after another restart.
+- **`queue.exclusive('todos', action)`** runs `action`, such as a refresh, while nothing in that line is being sent, so its answer always includes what was delivered.
+- **`queue.setOwner(userId)`** keeps users apart: only the current owner's mutations are visible and sent, and the others wait until their owner is back. When a session expires, call `setOwner(null)` and then `resetStore(keepQueue: true)` to clear the cache without losing changes. Do it before the next user signs in: otherwise the last user's mutations could be sent with the new token.
 
 **App lifecycle.** `GraphQLProvider` tells the client when the app goes to the background, with no setup needed:
 
@@ -312,6 +361,19 @@ if (result case GraphQLFailure(:final exception)) {
 ```
 
 Helpers: `result.dataOrNull`, `result.dataOrThrow`, `result.map(...)`, `result.when(success: ..., failure: ...)`.
+
+**Failures inside the data.** Some servers answer `{"addTodo": {"success": false, "message": "..."}}` instead of a GraphQL error. Tell the client, and such an answer becomes a failure like any GraphQL error: with the default error policy it isn't cached, and the offline queue doesn't take it for a delivery:
+
+```dart
+GraphQLClient(
+  endpoint,
+  responseErrors: (request, data) => [
+    for (final value in data.values)
+      if (value case {'success': false, 'message': final String message})
+        GraphQLError(message: message),
+  ],
+);
+```
 
 **Partial data:** by default (`ErrorPolicy.none`) any GraphQL error makes the result a failure. Use `ErrorPolicy.all` to get data and errors together, or `ErrorPolicy.ignore` to drop errors when data exists.
 

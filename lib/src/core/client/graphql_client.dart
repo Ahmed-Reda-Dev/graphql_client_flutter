@@ -20,8 +20,10 @@ import '../transport/websocket/subscription_protocol.dart';
 import '../transport/websocket/websocket_transport.dart';
 import 'graphql_observer.dart';
 import 'observable_query.dart';
+import 'offline_mutation.dart';
 import 'offline_queue.dart';
 import 'query_manager.dart';
+import 'queued_mutation.dart';
 import 'result_mapper.dart';
 
 /// The entry point: runs queries, mutations and subscriptions.
@@ -65,6 +67,11 @@ final class GraphQLClient {
   /// - [logging] / [logger]: logs operations with credentials redacted.
   /// - [interceptors]: extra Dio interceptors, run after the built-in ones.
   /// - [httpClientAdapter]: custom Dio adapter (pinning, proxies, tests).
+  /// - [responseErrors]: finds failures the server reports inside the data
+  ///   of a successful answer, for queries and mutations. The result is then
+  ///   a [GraphQLFailure] and is not cached, as for any GraphQL error.
+  /// - [offlineMutations]: how the [offlineQueue] treats a mutation, by
+  ///   operation name.
   /// - [offlineRetryDelay]: wait before each automatic retry of the
   ///   [offlineQueue] (default: 2s, 4s, 8s... up to a minute).
   factory GraphQLClient(
@@ -93,6 +100,8 @@ final class GraphQLClient {
     List<Interceptor> interceptors = const [],
     HttpClientAdapter? httpClientAdapter,
     List<GraphQLObserver> observers = const [],
+    ResponseErrors? responseErrors,
+    Map<String, OfflineMutation> offlineMutations = const {},
     RetryDelay? offlineRetryDelay,
   }) {
     assert(
@@ -146,6 +155,8 @@ final class GraphQLClient {
       defaultMaxAge: defaultMaxAge,
       addTypename: addTypename,
       observers: observers,
+      responseErrors: responseErrors,
+      offlineMutations: offlineMutations,
       offlineRetryDelay: offlineRetryDelay,
     );
   }
@@ -160,11 +171,15 @@ final class GraphQLClient {
     this.defaultMaxAge,
     this.addTypename = true,
     List<GraphQLObserver> observers = const [],
+    ResponseErrors? responseErrors,
+    Map<String, OfflineMutation> offlineMutations = const {},
     RetryDelay? offlineRetryDelay,
   }) : _manager = QueryManager(
           transport: transport,
           cache: cache ?? GraphQLCache(),
           observers: [...observers],
+          responseErrors: responseErrors,
+          offlineMutations: offlineMutations,
           offlineRetryDelay: offlineRetryDelay,
         ) {
     if (devToolsEnabled) _attachDevTools(transport);
@@ -297,6 +312,34 @@ final class GraphQLClient {
     );
   }
 
+  /// Queues a mutation to be sent when the server can be reached, and
+  /// completes as soon as it is saved on the device, not when it is
+  /// delivered. Use it to never keep the user waiting; use [mutate] with
+  /// `queueIfOffline` to wait for the answer.
+  ///
+  /// [extra] is JSON of your own that is kept with it, e.g. a title to show
+  /// while it waits. See [OfflineQueue] for reading, changing and removing
+  /// what is queued.
+  ///
+  /// Throws a [GraphQLException], leaving nothing queued, if the document
+  /// is invalid, [variables] or [extra] are not JSON (file uploads), or it
+  /// cannot be saved.
+  Future<QueuedMutation> queueMutation(
+    String document, {
+    JsonMap variables = const {},
+    String? operationName,
+    JsonMap extra = const {},
+  }) async {
+    final request = _requestOrFailure(
+      document,
+      variables,
+      operationName,
+      const {},
+      GraphQLOperationType.mutation,
+    );
+    return offlineQueue.add(request.dataOrThrow, extra);
+  }
+
   /// Watches a query: emits cached data, network data and every later
   /// cache change that affects it.
   ///
@@ -382,12 +425,17 @@ final class GraphQLClient {
   /// Clears the cache and refetches every watched query, e.g. after the
   /// user signs out and in as someone else.
   ///
+  /// The current owner's queued mutations are discarded too, so they are
+  /// never sent as the next user. With [keepQueue] they stay: pass it only
+  /// if the same user goes on, or if [OfflineQueue.setOwner] keeps users
+  /// apart.
+  ///
   /// Completes after the cleared cache has been persisted, so no data from
   /// the previous user remains on disk.
-  Future<void> resetStore() async {
+  Future<void> resetStore({bool keepQueue = false}) async {
     _manager.clearInflight();
-    await offlineQueue.clear(); // Never send them as the next user.
-    cache.clear();
+    if (!keepQueue) await offlineQueue.clear();
+    offlineQueue.clearCache();
     await cache.flush();
     await _manager.refetchAll();
   }

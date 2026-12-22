@@ -221,6 +221,101 @@ void main() {
       expect(mock.requestsFor('Users'), hasLength(2));
       await subscription.cancel();
     });
+
+    group('while an older read is still running', () {
+      late Completer<void> firstRead;
+      late Completer<void> secondRead;
+      late ObservableQuery<JsonMap> watch;
+      late StreamSubscription<GraphQLResult<JsonMap>> subscription;
+      late List<List<String>> shown;
+
+      /// The first read saw the list before the mutation, the second after.
+      setUp(() async {
+        firstRead = Completer();
+        secondRead = Completer();
+        shown = [];
+        mock.on('Users')
+          ..respond((_) async {
+            await firstRead.future;
+            return GraphQLResponse(data: {
+              'users': [userJson('1', 'Ada')]
+            });
+          })
+          ..respond((_) async {
+            await secondRead.future;
+            return GraphQLResponse(data: {
+              'users': [userJson('1', 'Ada'), userJson('2', 'Alan')]
+            });
+          });
+        watch = client.watchQuery<JsonMap>(listUsers,
+            fetchPolicy: FetchPolicy.cacheAndNetwork);
+        subscription = watch.stream.listen((r) => shown.add(namesIn(r)));
+        await pumpEventQueue();
+      });
+
+      tearDown(() => subscription.cancel());
+
+      List<String> cachedNames() => [
+            for (final user in client.cache.read(listUsers)?['users'] as List)
+              (user as JsonMap)['name'] as String
+          ];
+
+      test('refetchQueries asks the server again', () async {
+        mock.on('AddUser').reply({'addUser': userJson('2', 'Alan')});
+
+        final mutation = client.mutate(addUser,
+            variables: {'name': 'Alan'}, refetchQueries: ['Users']);
+        await pumpEventQueue();
+        firstRead.complete();
+        await pumpEventQueue();
+        secondRead.complete();
+        await mutation;
+        await pumpEventQueue(); // Stream events arrive after the call ends.
+
+        expect(cachedNames(), ['Ada', 'Alan']);
+        expect(shown.last, ['Ada', 'Alan']);
+      });
+
+      test('an older answer that arrives last changes nothing', () async {
+        mock.on('AddUser').reply({'addUser': userJson('2', 'Alan')});
+
+        final mutation = client.mutate(addUser,
+            variables: {'name': 'Alan'}, refetchQueries: ['Users']);
+        await pumpEventQueue();
+        secondRead.complete();
+        await mutation;
+        firstRead.complete();
+        await pumpEventQueue();
+
+        expect(cachedNames(), ['Ada', 'Alan']);
+        expect(shown.last, ['Ada', 'Alan']);
+      });
+
+      test('a read after a mutation timed out asks the server again', () async {
+        // The server may have run it, so the older read can't be trusted.
+        mock.on('AddUser').fail(GraphQLErrorKind.timeout);
+
+        await client.mutate(addUser, variables: {'name': 'Alan'});
+        final read = watch.refetch();
+        secondRead.complete();
+
+        expect(namesIn(await read), ['Ada', 'Alan']);
+        firstRead.complete();
+      });
+
+      test('an older answer is used when the newer read fails', () async {
+        mock
+          ..on('AddUser').reply({'addUser': userJson('2', 'Alan')})
+          ..on('Users').fail(GraphQLErrorKind.network);
+
+        await client.mutate(addUser,
+            variables: {'name': 'Alan'}, refetchQueries: ['Users']);
+        firstRead.complete();
+        await pumpEventQueue();
+
+        expect(cachedNames(), ['Ada']);
+      });
+    });
   });
 
   group('watchQuery', () {

@@ -6,18 +6,29 @@ import '../request/cancellation_token.dart';
 import '../request/graphql_document.dart';
 import '../request/graphql_request.dart';
 import '../request/policies.dart';
+import '../response/graphql_error.dart';
 import '../response/graphql_exception.dart';
 import '../response/graphql_response.dart';
 import '../response/graphql_result.dart';
 import '../transport/graphql_transport.dart';
 import 'graphql_observer.dart';
 import 'observable_query.dart';
+import 'offline_mutation.dart';
 import 'offline_queue.dart';
 import 'result_mapper.dart';
 
 /// Updates the cache after a mutation. [data] is the mutation's result data
 /// (or the optimistic response while the mutation is in flight).
 typedef CacheUpdater = void Function(GraphQLCache cache, JsonMap data);
+
+/// Finds failures a server reports inside the data of a successful answer,
+/// such as `{"save": {"success": false, "code": "BUSY"}}`.
+///
+/// Returns them as errors, or null (or an empty list) when [data] is fine.
+typedef ResponseErrors = List<GraphQLError>? Function(
+  GraphQLRequest request,
+  JsonMap data,
+);
 
 /// Executes operations against the transport and the cache.
 ///
@@ -32,12 +43,15 @@ final class QueryManager {
     required this.transport,
     required this.cache,
     required this.observers,
+    this.responseErrors,
+    Map<String, OfflineMutation> offlineMutations = const {},
     RetryDelay? offlineRetryDelay,
   }) {
     observers.add(
       offlineQueue = OfflineQueue(
         cache: cache,
         send: fetch,
+        options: offlineMutations,
         retryDelay: offlineRetryDelay,
       ),
     );
@@ -52,10 +66,14 @@ final class QueryManager {
   /// Receive operation events.
   final List<GraphQLObserver> observers;
 
+  /// Finds failures inside successful answers.
+  final ResponseErrors? responseErrors;
+
   /// Mutations waiting for the network (`queueIfOffline`).
   late final OfflineQueue offlineQueue;
 
-  final Map<String, Future<GraphQLResponse>> _inflight = {};
+  /// Shareable queries on their way, by identity, oldest first.
+  final Map<String, List<_RunningQuery>> _running = {};
   final Set<ObservableQuery<Object?>> _watched = {};
   int _optimisticIds = 0;
   bool _appVisible = true;
@@ -114,21 +132,69 @@ final class QueryManager {
   /// Sends [request] over the network.
   ///
   /// Identical queries in flight at the same time share one request, unless
-  /// a [cancelToken] is given (cancelling must not affect other callers).
+  /// a [cancelToken] is given (cancelling must not affect other callers) or
+  /// a mutation ended since that request was sent (its answer may predate
+  /// the mutation).
   Future<GraphQLResponse> fetch(
     GraphQLRequest request, {
     CancellationToken? cancelToken,
   }) {
-    final canShare =
-        cancelToken == null && request.type == GraphQLOperationType.query;
-    if (!canShare) return _send(request, cancelToken);
+    if (request.type == GraphQLOperationType.mutation) {
+      // Also after a failure: the server may have run it before a timeout.
+      return _send(request, cancelToken).whenComplete(_stopSharing);
+    }
+    if (cancelToken != null) return _send(request, cancelToken);
 
     final key = request.identity;
-    // The callback must not return the removed value: it is this same
-    // future, and whenComplete would wait for it, deadlocking.
-    return _inflight[key] ??= _send(request, null).whenComplete(() {
-      _inflight.remove(key);
-    });
+    final running = _running[key] ??= [];
+    if (running.isNotEmpty && running.last.isShared) {
+      return running.last.response;
+    }
+    // Observers may tell requests apart by instance (a watched query always
+    // sends the same one), so two on their way at once must be two objects.
+    final sent =
+        running.isEmpty ? request : request.withVariables(request.variables);
+    final query = _RunningQuery();
+    running.add(query);
+    unawaited(_sendShared(sent, key, query, running));
+    return query.response;
+  }
+
+  /// Sends [request] as [query], the newest of the identical queries in
+  /// [running], which are listed under [key].
+  ///
+  /// Answers can arrive out of order. A request ends with the answer of a
+  /// newer one, as soon as that arrives, so old data never replaces it.
+  Future<void> _sendShared(
+    GraphQLRequest request,
+    String key,
+    _RunningQuery query,
+    List<_RunningQuery> running,
+  ) async {
+    try {
+      final response = await _send(request, null);
+      if (response.data != null && !response.hasErrors) {
+        for (final older in running.takeWhile((q) => !identical(q, query))) {
+          older.complete(response);
+        }
+      }
+      query.complete(response);
+    } on GraphQLException catch (e, stackTrace) {
+      query.fail(e, stackTrace);
+    } finally {
+      running.remove(query);
+      if (running.isEmpty && identical(_running[key], running)) {
+        _running.remove(key);
+      }
+    }
+  }
+
+  /// Makes later queries start their own requests instead of sharing one
+  /// that is already running.
+  void _stopSharing() {
+    for (final running in _running.values) {
+      running.last.isShared = false;
+    }
   }
 
   Future<GraphQLResponse> _send(
@@ -145,8 +211,10 @@ final class QueryManager {
     final watch = Stopwatch()..start();
     observers.notify((o) => o.onRequest(request));
     try {
-      final response =
-          await transport.execute(request, cancelToken: cancelToken);
+      final response = _withResponseErrors(
+        request,
+        await transport.execute(request, cancelToken: cancelToken),
+      );
       observers.notify((o) => o.onResponse(request, response, watch.elapsed));
       return response;
     } catch (e, stackTrace) {
@@ -154,6 +222,31 @@ final class QueryManager {
       observers.notify((o) => o.onError(request, exception, watch.elapsed));
       throw exception;
     }
+  }
+
+  /// Adds what [responseErrors] finds to [response]'s errors, before
+  /// anything else sees it: observers, the cache and the offline queue then
+  /// treat it like any other GraphQL error.
+  ///
+  /// If [responseErrors] throws, that is reported to the current [Zone] and
+  /// the answer is used as it is.
+  GraphQLResponse _withResponseErrors(
+    GraphQLRequest request,
+    GraphQLResponse response,
+  ) {
+    final data = response.data;
+    if (responseErrors == null || data == null) return response;
+    List<GraphQLError>? found;
+    _guardUserCode(() => found = responseErrors?.call(request, data));
+    if (found case final errors? when errors.isNotEmpty) {
+      return GraphQLResponse(
+        data: data,
+        errors: [...response.errors, ...errors],
+        extensions: response.extensions,
+        statusCode: response.statusCode,
+      );
+    }
+    return response;
   }
 
   /// Runs a query once according to [fetchPolicy].
@@ -275,7 +368,7 @@ final class QueryManager {
 
   /// Drops shared in-flight requests so later calls start fresh ones, e.g.
   /// after the user changes.
-  void clearInflight() => _inflight.clear();
+  void clearInflight() => _running.clear();
 
   /// Runs a mutation, applying [optimisticResponse] while it is in flight.
   ///
@@ -388,5 +481,24 @@ final class QueryManager {
   /// Refetches every watched query.
   Future<void> refetchAll() async {
     await Future.wait(_watched.toList().map((q) => q.refetch()));
+  }
+}
+
+/// A query on its way to the server.
+final class _RunningQuery {
+  final _answer = Completer<GraphQLResponse>();
+
+  Future<GraphQLResponse> get response => _answer.future;
+
+  /// Whether identical queries may wait for this one's answer.
+  bool isShared = true;
+
+  /// Ends it with [response], unless a newer answer came first.
+  void complete(GraphQLResponse response) {
+    if (!_answer.isCompleted) _answer.complete(response);
+  }
+
+  void fail(GraphQLException error, StackTrace stackTrace) {
+    if (!_answer.isCompleted) _answer.completeError(error, stackTrace);
   }
 }

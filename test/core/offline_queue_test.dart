@@ -151,6 +151,23 @@ void main() {
     });
   }
 
+  for (final status in [408, 425, 429]) {
+    test('HTTP $status (try again later) keeps the mutation queued', () async {
+      var busy = true;
+      mock.on('Rename').respond((_) {
+        if (busy) throw GraphQLException.fromErrors([], statusCode: status);
+        return GraphQLResponse(data: {'renameUser': userJson('Grace')});
+      });
+      final pending = renameTo('Grace');
+      await pumpEventQueue();
+      expect(client.offlineQueue.length, 1);
+
+      busy = false;
+      await client.offlineQueue.flush();
+      expect((await pending).isSuccess, isTrue);
+    });
+  }
+
   test('restored mutations are not sent while the client is created', () async {
     reachable = false;
     unawaited(renameTo('Grace'));

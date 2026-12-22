@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -51,6 +52,38 @@ void main() {
     expect(success['durationMs'], isA<int>());
     expect((success['data'] as JsonMap)['user'], isNotNull);
     expect(operations().last['errorKind'], 'timeout');
+  });
+
+  test('a refetch that overlaps an older read is its own operation', () async {
+    final olderRead = Completer<void>();
+    const ada = GraphQLResponse(data: {
+      'user': {'__typename': 'User', 'id': '1', 'name': 'Ada'},
+    });
+    final mock = MockTransport()
+      ..on('Save').reply({'save': true})
+      ..on('GetUser').respond((_) => olderRead.future.then((_) => ada));
+    final client = GraphQLClient.custom(transport: mock);
+    addTearDown(client.dispose);
+    final watch =
+        client.watchQuery<JsonMap>('query GetUser { user { id name } }');
+    final subscription = watch.stream.listen((_) {});
+    addTearDown(subscription.cancel);
+    await pumpEventQueue();
+
+    await client.mutate<JsonMap>('mutation Save { save }');
+    final refetch = watch.refetch();
+    olderRead.complete();
+    await refetch;
+
+    final statuses = <Object?, List<Object?>>{};
+    for (final op in operations()) {
+      if (op['operationName'] != 'GetUser') continue;
+      (statuses[op['id']] ??= []).add(op['status']);
+    }
+    expect(statuses.values, [
+      ['pending', 'success'],
+      ['pending', 'success'],
+    ]);
   });
 
   test('the cache can be inspected and cleared', () async {

@@ -5,6 +5,7 @@ import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:gql/ast.dart' as ast;
 import 'package:gql/language.dart' as gql;
+import 'package:meta/meta.dart';
 import 'package:normalize/normalize.dart';
 import 'package:normalize/utils.dart' as normalize_utils;
 import 'package:source_span/source_span.dart';
@@ -254,10 +255,21 @@ final class GraphQLCache {
     _scheduleNotify();
   }
 
-  /// Removes everything, including optimistic data.
+  /// The store entry that holds the offline queue. Ids starting with `$` are
+  /// never entities.
+  @internal
+  static const queueId = r'$offlineQueue';
+
+  /// Removes everything, including optimistic data, except the mutations
+  /// waiting in the offline queue (see `GraphQLClient.resetStore`).
   void clear() {
     _generation++;
-    store.clear();
+    if (store.get(queueId) == null) {
+      store.clear();
+    } else {
+      // One by one, so that the queue is never missing on disk.
+      store.keys.where((id) => id != queueId).toList().forEach(store.delete);
+    }
     _lru?.clear();
     _optimisticLayers.clear();
     _scheduleNotify();

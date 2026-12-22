@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`client.queueMutation(...)`** saves a mutation on the device and completes right away, so nothing has to wait for the network. `extra` keeps your own JSON with it.
+- **`offlineMutations`** on the client says how the queue treats each operation, also after a restart:
+  - `beforeSend` can send it, change its variables, finish it because the server already has it, reject it, skip it, or try later. Use it to check before a resend.
+  - `onFailure` can retry, skip it and go on with the next one, or reject it.
+  - `keepWhenDone` keeps delivered and rejected mutations, with the answer or error, until you remove them.
+  - `line` gives mutations an order of their own, so a stuck one doesn't hold back the others.
+- **`offlineQueue`** has `mutations`, `update` and `remove` for single mutations, `exclusive` to read while nothing is being sent, and `setOwner` to keep users apart.
+- **`resetStore(keepQueue: true)`** clears the cache but not the queue.
+- **`responseErrors`** on the client turns a failure inside a successful answer (`{"success": false}`) into a failed result that is not cached.
+
+### Changed
+- After a 5xx or 429 answer, the offline queue waits for its retry delay (or `flush()`, or the app returning to the foreground). Before, any answer to another request started the next try at once. It does the same when a try that was started by such an answer fails too.
+- Before the first try, a mutation queued with `queueIfOffline` is saved to disk, so that after a crash the app knows the server may have it.
+- `cache.clear()` no longer removes the offline queue from disk. `resetStore()` still does.
+
+### Fixed
+- A mutation queued with `queueIfOffline` is no longer dropped when it may succeed later. It stays queued after:
+  - HTTP 408, 425 and 429 (too many requests)
+  - 401, `UNAUTHENTICATED` and 5xx answers that carry GraphQL errors (without them, it was kept already)
+  - a redirect or an HTML page, as from the login page of a public network
+  - a connection that is cut during the answer, which now has the kind `network`
+- A queued mutation that is on its way when the user signs out is cancelled. Before, if its token had expired, it could be sent again with the next user's token.
+- `setOnline(true)` or `setAppVisible(true)` after `dispose()` no longer sends queued mutations.
+- Changing a list or map after passing it in the variables of a queued mutation no longer changes what is sent.
+- Queued mutations saved by a newer version of this package are kept for it, and optimistic data that doesn't fit its document no longer makes the client throw when the app starts.
+- `refetchQueries`, `refetch()` and queries run after a mutation no longer share a request that was sent before the mutation ended, so they can't return data from before it. This also holds after a mutation that failed, because the server may have run it before a timeout.
+- When identical queries are answered out of order, an older answer no longer replaces a newer one in the cache or in watched queries. The older query ends with the newer answer as soon as that arrives.
+
 ## [2.6.2]
 
 ### Fixed

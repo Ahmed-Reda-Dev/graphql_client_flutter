@@ -25,7 +25,8 @@ final class OperationWriter {
   static const _clientMembers = {
     'query', 'mutate', 'subscribe', 'watchQuery', 'refetchQueries', //
     'resetStore', 'dispose', 'cache', 'offlineQueue', 'setOnline',
-    'setAppVisible', 'isOnline', 'isAppVisible', 'defaultFetchPolicy',
+    'setAppVisible', 'queueMutation', 'isOnline', 'isAppVisible',
+    'defaultFetchPolicy',
     'defaultErrorPolicy', 'defaultMaxAge', 'addTypename',
   };
 
